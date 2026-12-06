@@ -8,8 +8,22 @@ OPS = datos.buscar_usuario("ops@equipo.example", "EQUIPO-DEMO-2026")
 
 
 def test_mis_cargas_estado():
-    for est in ("En tránsito", "en transito"):
+    for est in ("En tránsito", "en transito", "tránsito", "TRANSITO"):
         assert [v["folio"] for v in datos.mis_cargas(ANA, est)] == ["20418"]
+    assert [v["folio"] for v in datos.mis_cargas(ANA, "entregadas")] == ["20390"]
+
+
+def test_folio_numerico():
+    assert datos.rastrear(ANA, 20418)["folio"] == "20418"
+    assert datos.rastrear(ANA, 20431) is None
+
+
+def test_candado_falla_cerrado():
+    """Un campo nuevo en los datos no llega al cliente si no está en la lista blanca."""
+    viaje = dict(datos.cargar()["viajes"][0], margen_real=0.3, notas_internas="secreto")
+    v = datos.para_cliente(viaje, ANA)
+    assert "margen_real" not in v and "notas_internas" not in v
+    assert all(set(d) == {"nombre", "url"} for d in v["documentos"])
 
 
 def test_ana_no_ve_ajenos():

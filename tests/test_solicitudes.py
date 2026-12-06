@@ -1,17 +1,13 @@
 import sqlite3
-import sys
-from pathlib import Path
 
 import httpx
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from sunfast import config, solicitudes  # noqa: E402
-from sunfast.modelos import Usuario  # noqa: E402
+from sunfast import config, db, solicitudes
+from sunfast.modelos import Usuario
 
 ANA = Usuario("ana@uno.example", "Ana Ríos", "Agrícola Demo Uno", "cliente")
-OPS = Usuario("ops@sunfast.example", "Ops", None, "equipo")
+OPS = Usuario("ops@equipo.example", "Operaciones", None, "equipo")
 
 
 class Resp:
@@ -20,84 +16,82 @@ class Resp:
 
 
 @pytest.fixture
-def env(monkeypatch, tmp_path):
-    try:
-        from sunfast import datos  # noqa: F401
-    except ImportError:  # respaldo mientras datos.py no exista
-        import types
-
-        falso = types.ModuleType("sunfast.datos")
-        ciudades = {"hermosillo": "Hermosillo, Son.", "tijuana": "Tijuana, B.C."}
-        equipos = {"refrigerado": "Refrigerado", "seco": "Seco"}
-        falso.resolver_ciudad = lambda t: ciudades.get(t.strip().lower())
-        falso.resolver_equipo = lambda t: equipos.get(t.strip().lower())
-        monkeypatch.setitem(sys.modules, "sunfast.datos", falso)
-        import sunfast
-
-        monkeypatch.setattr(sunfast, "datos", falso, raising=False)
+def avisos(monkeypatch, tmp_path):
+    """Base temporal + webhook falso. Devuelve la lista de avisos enviados."""
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setattr(config, "WEBHOOK_URL", "https://example.test/hook")
-    llamadas = []
+    db.inicializar()
+    enviados = []
 
     def fake_post(url, json=None, timeout=None):
-        llamadas.append((url, json))
+        enviados.append((url, json))
         return Resp(200)
 
     monkeypatch.setattr(httpx, "post", fake_post)
-    return llamadas
+    return enviados
 
 
-def _pedir(u=ANA, fecha="2026-12-07"):
-    return solicitudes.crear_solicitud(
-        u, "Hermosillo", "Tijuana", fecha, "refrigerado", "Uva de mesa"
-    )
+def _pedir(u=ANA, fecha="2026-12-07", producto="Uva de mesa", notas=None, origen="Hermosillo"):
+    return solicitudes.crear_solicitud(u, origen, "Tijuana", fecha, "refrigerado", producto, notas)
 
 
-def test_primera_solicitud(env):
+def test_caso_del_juez(avisos):
     r = _pedir()
     assert r["ok"] and r["referencia"] == "SF-0001" and r["aviso_enviado"] is True
-    assert r["equipo"] == "Refrigerado"
-    url, p = env[0]
+    url, p = avisos[0]
     assert url == "https://example.test/hook"
     assert p["empresa"] == "Agrícola Demo Uno"
     assert p["ruta"] == "Hermosillo, Son. → Tijuana, B.C."
-    assert p["equipo"] == "Refrigerado" and p["producto"] == "Uva de mesa"
-    assert p["fecha"] == "2026-12-07" and p["content"] == p["text"]
-    assert "SF-0001" in p["content"]
+    assert (p["fecha"], p["equipo"], p["producto"]) == ("2026-12-07", "Refrigerado", "Uva de mesa")
+    assert p["content"] == p["text"] and "SF-0001" in p["content"]
 
 
-def test_consecutivas(env):
-    assert _pedir()["referencia"] == "SF-0001"
-    assert _pedir()["referencia"] == "SF-0002"
+def test_referencias_consecutivas(avisos):
+    assert [_pedir()["referencia"] for _ in range(3)] == ["SF-0001", "SF-0002", "SF-0003"]
 
 
-def test_webhook_falla(env, monkeypatch):
-    def boom(*a, **k):
+def test_webhook_caido_guarda_igual(avisos, monkeypatch):
+    def caido(*a, **k):
         raise httpx.ConnectError("sin red")
 
-    monkeypatch.setattr(httpx, "post", boom)
+    monkeypatch.setattr(httpx, "post", caido)
     r = _pedir()
     assert r["ok"] and r["aviso_enviado"] is False
-    row = sqlite3.connect(config.DB_PATH).execute(
-        "SELECT referencia, webhook_ok FROM solicitudes"
-    ).fetchone()
-    assert row == ("SF-0001", 0)
+    fila = sqlite3.connect(config.DB_PATH).execute("SELECT referencia, webhook_ok FROM solicitudes").fetchone()
+    assert fila == ("SF-0001", 0)
 
 
-def test_webhook_no_2xx(env, monkeypatch):
+def test_webhook_no_2xx(avisos, monkeypatch):
     monkeypatch.setattr(httpx, "post", lambda *a, **k: Resp(500))
     assert _pedir()["aviso_enviado"] is False
 
 
-def test_fecha_invalida(env):
+def test_fecha_con_formato_invalido(avisos):
     r = _pedir(fecha="7 de diciembre")
     assert r["ok"] is False and "AAAA-MM-DD" in r["mensaje"]
 
 
-def test_equipo_invalido(env):
+def test_fecha_pasada_rechazada(avisos):
+    r = _pedir(fecha="2025-12-07")
+    assert r["ok"] is False and "ya pasó" in r["mensaje"]
+    assert avisos == []
+
+
+def test_equipo_invalido(avisos):
     r = solicitudes.crear_solicitud(ANA, "Hermosillo", "Tijuana", "2026-12-07", "xyz", "Uva")
     assert r["ok"] is False
 
 
-def test_ops_sin_empresa(env):
+def test_equipo_sin_empresa(avisos):
     assert _pedir(OPS)["empresa"] == "Sunfast (equipo)"
+
+
+def test_ciudad_con_estado(avisos):
+    assert _pedir(origen="Hermosillo, Sonora")["origen"] == "Hermosillo, Son."
+
+
+def test_aviso_sin_menciones_y_acotado(avisos):
+    _pedir(producto="@everyone urgente", notas="x" * 5000)
+    _, p = avisos[0]
+    assert p["allowed_mentions"] == {"parse": []}
+    assert len(p["content"]) <= solicitudes.LIMITE_DISCORD

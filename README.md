@@ -29,7 +29,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 | Variable | Descripción | Por defecto |
 |---|---|---|
 | `BASE_URL` | URL pública HTTPS sin barra final; base de todas las URLs OAuth | `http://localhost:8000` |
-| `MARGEN` | Margen de cotización | `0.12` |
+| `MARGEN` | Margen de cotización, en `[0, 1)` (se valida al arrancar) | `0.12` |
 | `WEBHOOK_URL` | Canal que recibe el aviso de `pedir_camion` | vacío |
 | `TOKEN_SECRET` | Secreto de tokens (obligatorio en producción) | valor solo para desarrollo |
 | `DB_PATH` | Ruta de SQLite | `data/local.db` (Azure: `/home/data/sunfast.db`) |

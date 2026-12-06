@@ -1,23 +1,32 @@
-"""Herramientas MCP de Sunfast. La identidad sale SIEMPRE del token (usuario_actual)."""
+"""Herramientas MCP de Sunfast.
+
+Ninguna herramienta recibe empresa, correo ni rol: la identidad sale SIEMPRE del token
+(`usuario_actual`) y el candado se aplica en `datos` antes de responder.
+"""
 
 import anyio
 
-from sunfast import cotizar as _cotizar
-from sunfast import datos, solicitudes
+from sunfast import config, datos, solicitudes
+from sunfast import cotizar as cotizacion
 from sunfast.auth import usuario_actual
+
+NO_ENCONTRADA = "No encuentro esa carga en tu cuenta."
+_DIAS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
 
 
 def registrar(mcp) -> None:
+    """Registra las 4 herramientas en el servidor MCP."""
+
     @mcp.tool(
         description=(
             "Lista las cargas (viajes) de la empresa del usuario con su estado, ruta, fechas, unidad, "
-            "operador, GPS y documentos. Filtro opcional por estado: 'En tránsito', 'Entregado', "
-            "'Facturado', 'Por confirmar'. No contiene costos ni datos del transportista."
+            "operador, GPS, documentos y el precio que paga a Sunfast. Filtro opcional por estado: "
+            "'En tránsito', 'Entregado', 'Facturado', 'Por confirmar'. No contiene costos ni datos del "
+            "transportista."
         )
     )
     async def mis_cargas(estado: str | None = None) -> dict:
-        u = usuario_actual()
-        return {"cargas": datos.mis_cargas(u, estado)}
+        return {"cargas": datos.mis_cargas(usuario_actual(), estado)}
 
     @mcp.tool(
         description=(
@@ -26,12 +35,9 @@ def registrar(mcp) -> None:
             "no está disponible."
         )
     )
-    async def rastrear(folio: str) -> dict:
-        u = usuario_actual()
-        r = datos.rastrear(u, folio)
-        if r is None:
-            return {"mensaje": "No encuentro esa carga en tu cuenta."}
-        return {"carga": r}
+    async def rastrear(folio: str | int) -> dict:
+        carga = datos.rastrear(usuario_actual(), folio)
+        return {"carga": carga} if carga else {"mensaje": NO_ENCONTRADA}
 
     @mcp.tool(
         description=(
@@ -41,19 +47,21 @@ def registrar(mcp) -> None:
         )
     )
     async def cotizar(origen: str, destino: str, equipo: str) -> dict:
-        usuario_actual()
-        return _cotizar.cotizar(origen, destino, equipo)
+        usuario_actual()  # exige sesión
+        return cotizacion.cotizar(origen, destino, equipo)
 
     @mcp.tool(
         description=(
-            "Solicita un camión a Sunfast. fecha en formato YYYY-MM-DD (hoy es 2026-12-05). equipo: "
-            "'Seco' o 'Refrigerado'. Devuelve una referencia SF-#### y avisa al equipo de operaciones."
+            f"Solicita un camión a Sunfast. fecha en formato AAAA-MM-DD (hoy es {config.HOY.isoformat()}, "
+            f"{_DIAS[config.HOY.weekday()]}). equipo: 'Seco' o 'Refrigerado'. Devuelve una referencia "
+            "SF-#### y avisa al equipo de operaciones."
         )
     )
     async def pedir_camion(
         origen: str, destino: str, fecha: str, equipo: str, producto: str, notas: str | None = None
     ) -> dict:
         u = usuario_actual()
+        # El webhook es una llamada HTTP bloqueante: va en un hilo para no frenar el event loop.
         return await anyio.to_thread.run_sync(
-            lambda: solicitudes.crear_solicitud(u, origen, destino, fecha, equipo, producto, notas)
+            solicitudes.crear_solicitud, u, origen, destino, fecha, equipo, producto, notas
         )

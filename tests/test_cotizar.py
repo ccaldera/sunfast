@@ -2,6 +2,8 @@ import json
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from sunfast import config, datos
 from sunfast.cotizar import calcular_precio, cotizar
 
@@ -40,6 +42,22 @@ def test_cotizar_sin_fugas():
 def test_no_reconocidos():
     assert "No reconozco la ciudad 'Narnia'" in cotizar("Narnia", "Ensenada", "seco")["mensaje"]
     assert not cotizar("guadalajara", "ensenada", "xyz")["ok"]
+
+
+def test_margen_float_y_rango():
+    assert calcular_precio(C, G, E, "Seco", config.HOY, 0.12) == 75000
+    for malo in ("1", "1.2", "-0.1"):
+        with pytest.raises(ValueError):
+            calcular_precio(C, G, E, "Seco", config.HOY, malo)
+    with pytest.raises(config.ConfigError):
+        config._margen("1")
+
+
+def test_ciudades_con_estado():
+    assert cotizar("Guadalajara, Jalisco", "Ensenada, Baja California", "seco")["precio_mxn"] == 75000
+    assert datos.resolver_ciudad("Tijuana B.C.") == T
+    assert datos.resolver_ciudad("ensen") == E
+    assert datos.resolver_ciudad("Narnia") is None
 
 
 def test_resolvers():

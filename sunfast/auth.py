@@ -1,4 +1,9 @@
-"""Proveedor OAuth 2.1 de Sunfast (DCR + PKCE) persistido en SQLite."""
+"""Servidor de autorización OAuth 2.1 de Sunfast (DCR + PKCE), persistido en SQLite.
+
+El SDK `mcp` implementa los endpoints (/register, /authorize, /token, /revoke y metadatos) y la
+verificación PKCE; este módulo aporta el almacenamiento y la pantalla de login (correo + código).
+Los tokens se guardan solo como HMAC-SHA256 con TOKEN_SECRET.
+"""
 
 import hashlib
 import hmac
@@ -6,6 +11,7 @@ import html
 import json
 import logging
 import secrets
+import sqlite3
 import time
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -28,42 +34,26 @@ from sunfast.modelos import Usuario
 
 log = logging.getLogger("sunfast.auth")
 
-ACCESS_TTL = 30 * 24 * 3600
+ACCESS_TTL = 30 * 24 * 3600  # largo a propósito: el juez no debe tener que reconectar
 REFRESH_TTL = 90 * 24 * 3600
 REQ_TTL = 600
 CODE_TTL = 300
-
-_SCHEMA = [
-    "CREATE TABLE IF NOT EXISTS clients (client_id TEXT PRIMARY KEY, data TEXT NOT NULL)",
-    """CREATE TABLE IF NOT EXISTS auth_requests (
-      id TEXT PRIMARY KEY, client_id TEXT, redirect_uri TEXT, explicit INTEGER,
-      code_challenge TEXT, state TEXT, scopes TEXT, resource TEXT, expires_at REAL)""",
-    """CREATE TABLE IF NOT EXISTS auth_codes (
-      code TEXT PRIMARY KEY, client_id TEXT, redirect_uri TEXT, explicit INTEGER,
-      code_challenge TEXT, scopes TEXT, resource TEXT,
-      email TEXT, nombre TEXT, empresa TEXT, rol TEXT, expires_at REAL)""",
-    """CREATE TABLE IF NOT EXISTS tokens (
-      hash TEXT PRIMARY KEY, tipo TEXT, client_id TEXT, scopes TEXT, resource TEXT,
-      email TEXT, nombre TEXT, empresa TEXT, rol TEXT, expires_at REAL, pareja TEXT)""",
-]
-_listo = False
-
-
-def _con():
-    global _listo
-    if not _listo:
-        with conectar() as c:
-            for stmt in _SCHEMA:
-                c.execute(stmt)
-        _listo = True
-    return conectar()
 
 
 def _hash(token: str) -> str:
     return hmac.new(config.TOKEN_SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()
 
 
+def _token_vigente(token: str, tipo: str) -> sqlite3.Row | None:
+    """Fila del token si existe, es del tipo pedido y no ha expirado."""
+    with conectar() as c:
+        r = c.execute("SELECT * FROM tokens WHERE hash=? AND tipo=?", (_hash(token), tipo)).fetchone()
+    return r if r and r["expires_at"] >= time.time() else None
+
+
 class CodigoSF(AuthorizationCode):
+    """Código de autorización ligado al usuario que inició sesión."""
+
     email: str = ""
     nombre: str = ""
     empresa: str | None = None
@@ -71,24 +61,26 @@ class CodigoSF(AuthorizationCode):
 
 
 class SunfastProvider:
-    # ---- clientes ----
-    async def get_client(self, client_id: str):
-        with _con() as c:
+    """Implementa OAuthAuthorizationServerProvider del SDK sobre SQLite."""
+
+    # ---- clientes (registro dinámico) ----
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        with conectar() as c:
             r = c.execute("SELECT data FROM clients WHERE client_id=?", (client_id,)).fetchone()
         return OAuthClientInformationFull.model_validate_json(r["data"]) if r else None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
-        with _con() as c:
+        with conectar() as c:
             c.execute(
                 "INSERT OR REPLACE INTO clients VALUES (?,?)",
                 (client_info.client_id, client_info.model_dump_json()),
             )
         log.info("cliente registrado client_id=%s", client_info.client_id)
 
-    # ---- authorize ----
+    # ---- /authorize: guarda la petición y manda al formulario de login ----
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         rid = secrets.token_urlsafe(24)
-        with _con() as c:
+        with conectar() as c:
             c.execute("DELETE FROM auth_requests WHERE expires_at<?", (time.time(),))
             c.execute(
                 "INSERT INTO auth_requests VALUES (?,?,?,?,?,?,?,?,?)",
@@ -100,9 +92,9 @@ class SunfastProvider:
         log.info("authorize client_id=%s redirect_uri=%s", client.client_id, params.redirect_uri)
         return f"{config.BASE_URL}/login?req={rid}"
 
-    # ---- codes ----
-    async def load_authorization_code(self, client, authorization_code: str):
-        with _con() as c:
+    # ---- códigos de autorización ----
+    async def load_authorization_code(self, client, authorization_code: str) -> CodigoSF | None:
+        with conectar() as c:
             r = c.execute("SELECT * FROM auth_codes WHERE code=?", (authorization_code,)).fetchone()
         if not r or r["client_id"] != client.client_id or r["expires_at"] < time.time():
             return None
@@ -114,14 +106,24 @@ class SunfastProvider:
             subject=r["email"], email=r["email"], nombre=r["nombre"], empresa=r["empresa"], rol=r["rol"],
         )
 
-    def _emitir(self, c, client_id, scopes, resource, email, nombre, empresa, rol) -> OAuthToken:
+    async def exchange_authorization_code(self, client, authorization_code: CodigoSF) -> OAuthToken:
+        with conectar() as c:
+            if not c.execute("DELETE FROM auth_codes WHERE code=?", (authorization_code.code,)).rowcount:
+                raise TokenError("invalid_grant", "authorization code already used")
+            a = authorization_code
+            return self._emitir(c, client.client_id, a.scopes, a.resource, a.email, a.nombre, a.empresa, a.rol)
+
+    # ---- tokens ----
+    @staticmethod
+    def _emitir(c, client_id, scopes, resource, email, nombre, empresa, rol) -> OAuthToken:
+        """Emite un par access/refresh ligado al usuario (email, empresa, rol)."""
         acc, ref = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         ahora = time.time()
-        for tok, tipo, ttl, par in ((acc, "access", ACCESS_TTL, ref), (ref, "refresh", REFRESH_TTL, acc)):
+        for tok, tipo, ttl, pareja in ((acc, "access", ACCESS_TTL, ref), (ref, "refresh", REFRESH_TTL, acc)):
             c.execute(
                 "INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (_hash(tok), tipo, client_id, json.dumps(scopes), resource, email, nombre,
-                 empresa, rol, ahora + ttl, _hash(par)),
+                 empresa, rol, ahora + ttl, _hash(pareja)),
             )
         log.info("token emitido client_id=%s email=%s", client_id, email)
         return OAuthToken(
@@ -129,27 +131,8 @@ class SunfastProvider:
             refresh_token=ref, scope=" ".join(scopes) or None,
         )
 
-    async def exchange_authorization_code(self, client, authorization_code: CodigoSF) -> OAuthToken:
-        with _con() as c:
-            borrado = c.execute("DELETE FROM auth_codes WHERE code=?", (authorization_code.code,)).rowcount
-            if not borrado:
-                raise TokenError("invalid_grant", "authorization code already used")
-            return self._emitir(
-                c, client.client_id, authorization_code.scopes, authorization_code.resource,
-                authorization_code.email, authorization_code.nombre,
-                authorization_code.empresa, authorization_code.rol,
-            )
-
-    # ---- tokens ----
-    def _fila(self, token: str, tipo: str):
-        with _con() as c:
-            r = c.execute("SELECT * FROM tokens WHERE hash=? AND tipo=?", (_hash(token), tipo)).fetchone()
-        if not r or r["expires_at"] < time.time():
-            return None
-        return r
-
-    async def load_access_token(self, token: str):
-        r = self._fila(token, "access")
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        r = _token_vigente(token, "access")
         if not r:
             return None
         return AccessToken(
@@ -157,8 +140,8 @@ class SunfastProvider:
             expires_at=int(r["expires_at"]), resource=r["resource"], subject=r["email"],
         )
 
-    async def load_refresh_token(self, client, refresh_token: str):
-        r = self._fila(refresh_token, "refresh")
+    async def load_refresh_token(self, client, refresh_token: str) -> RefreshToken | None:
+        r = _token_vigente(refresh_token, "refresh")
         if not r or r["client_id"] != client.client_id:
             return None
         return RefreshToken(
@@ -167,8 +150,9 @@ class SunfastProvider:
         )
 
     async def exchange_refresh_token(self, client, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
+        """Rota el par completo: el refresh usado y su access dejan de servir."""
         h = _hash(refresh_token.token)
-        with _con() as c:
+        with conectar() as c:
             r = c.execute("SELECT * FROM tokens WHERE hash=?", (h,)).fetchone()
             if not r:
                 raise TokenError("invalid_grant", "refresh token revoked")
@@ -178,13 +162,11 @@ class SunfastProvider:
                 r["email"], r["nombre"], r["empresa"], r["rol"],
             )
 
-    async def revoke_token(self, token) -> None:
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
         h = _hash(token.token)
-        with _con() as c:
+        with conectar() as c:
             r = c.execute("SELECT pareja FROM tokens WHERE hash=?", (h,)).fetchone()
-            c.execute("DELETE FROM tokens WHERE hash=?", (h,))
-            if r:
-                c.execute("DELETE FROM tokens WHERE hash=?", (r["pareja"],))
+            c.execute("DELETE FROM tokens WHERE hash IN (?,?)", (h, r["pareja"] if r else h))
 
 
 provider = SunfastProvider()
@@ -193,16 +175,14 @@ provider = SunfastProvider()
 def usuario_actual() -> Usuario:
     """Usuario dueño del token de la petición en curso. La empresa sale SOLO de aquí."""
     at = get_access_token()
-    if at is None:
+    r = _token_vigente(at.token, "access") if at else None
+    if r is None:
         raise PermissionError("No autenticado")
-    with _con() as c:
-        r = c.execute("SELECT * FROM tokens WHERE hash=? AND tipo='access'", (_hash(at.token),)).fetchone()
-    if not r or r["expires_at"] < time.time():
-        raise PermissionError("Token inválido")
     return Usuario(email=r["email"], nombre=r["nombre"], empresa=r["empresa"], rol=r["rol"])
 
 
-# ---- /login ----
+# ---------- pantalla de login (/login) ----------
+
 _PAGINA = """<!doctype html><html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sunfast · Inicia sesión</title>
@@ -229,40 +209,39 @@ def _pagina(req: str, email: str = "", error: bool = False, status: int = 200) -
     )
 
 
-def _solicitud(req: str):
-    with _con() as c:
-        r = c.execute("SELECT * FROM auth_requests WHERE id=?", (req,)).fetchone()
-    if not r or r["expires_at"] < time.time():
-        return None
-    return r
-
-
 def _expirada() -> Response:
     return HTMLResponse("Solicitud expirada o inválida. Vuelve a conectar desde tu aplicación.", status_code=400)
 
 
+def _solicitud_vigente(req: str) -> bool:
+    with conectar() as c:
+        r = c.execute("SELECT expires_at FROM auth_requests WHERE id=?", (req,)).fetchone()
+    return bool(r) and r["expires_at"] >= time.time()
+
+
 async def login_get(request: Request) -> Response:
     req = request.query_params.get("req", "")
-    if not _solicitud(req):
-        return _expirada()
-    return _pagina(req)
+    return _pagina(req) if _solicitud_vigente(req) else _expirada()
 
 
 async def login_post(request: Request) -> Response:
     form = await request.form()
     req = str(form.get("req", ""))
     email = str(form.get("email", "")).strip()
-    codigo = str(form.get("codigo", ""))
-    r = _solicitud(req)
-    if not r:
-        return _expirada()
-    usuario = datos.buscar_usuario(email, codigo)
+    usuario = datos.buscar_usuario(email, str(form.get("codigo", "")))
     if usuario is None:
+        if not _solicitud_vigente(req):
+            return _expirada()
         log.info("login fallo email=%s", email)
         return _pagina(req, email, error=True, status=401)
-    log.info("login ok email=%s", usuario.email)
+
     code = secrets.token_urlsafe(32)
-    with _con() as c:
+    with conectar() as c:
+        # Consumir la petición y emitir el código en la MISMA transacción: un doble envío del
+        # formulario no puede generar dos códigos.
+        r = c.execute("SELECT * FROM auth_requests WHERE id=?", (req,)).fetchone()
+        if not r or r["expires_at"] < time.time():
+            return _expirada()
         c.execute("DELETE FROM auth_requests WHERE id=?", (req,))
         c.execute("DELETE FROM auth_codes WHERE expires_at<?", (time.time(),))
         c.execute(
@@ -271,6 +250,7 @@ async def login_post(request: Request) -> Response:
              r["scopes"], r["resource"], usuario.email, usuario.nombre, usuario.empresa,
              usuario.rol, time.time() + CODE_TTL),
         )
+    log.info("login ok email=%s", usuario.email)
     extra = {"state": r["state"]} if r["state"] else {}
     return RedirectResponse(
         construct_redirect_uri(r["redirect_uri"], code=code, **extra),

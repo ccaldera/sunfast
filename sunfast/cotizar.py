@@ -1,49 +1,63 @@
-"""Cotización automática: promedio de los 3 costos vigentes más bajos + margen."""
+"""Cotización automática: promedio de los 3 costos vigentes más bajos dividido entre (1 - margen).
+
+Solo devuelve el precio al cliente: nunca costos, proveedores ni el margen.
+"""
 
 from datetime import date, timedelta
 from decimal import ROUND_CEILING, Decimal
 
-from . import config, datos
+from sunfast import config, datos
+
+MINIMO_COSTOS = 3
 
 
-def calcular_precio(costos, origen, destino, equipo, hoy: date, margen: Decimal) -> int | None:
-    por_prov: dict[str, tuple[date, int]] = {}
+def calcular_precio(
+    costos: list[dict], origen: str, destino: str, equipo: str, hoy: date, margen: Decimal | str
+) -> int | None:
+    """Función pura. `precio = ceil(promedio(3 costos más bajos) / (1 - margen))`.
+
+    - Solo costos del mismo origen, destino y equipo.
+    - Solo vigentes: `fecha + vigencia_dias >= hoy`.
+    - De cada proveedor, solo su costo más reciente.
+    - Con menos de 3 costos no hay precio automático (None).
+    """
+    margen = Decimal(str(margen))
+    if not Decimal(0) <= margen < Decimal(1):
+        raise ValueError(f"margen fuera de rango [0, 1): {margen}")
+
+    reciente: dict[str, tuple[date, int]] = {}
     for c in costos:
-        if c["origen"] != origen or c["destino"] != destino or c["equipo"] != equipo:
+        if (c["origen"], c["destino"], c["equipo"]) != (origen, destino, equipo):
             continue
-        f = date.fromisoformat(c["fecha"])
-        if f + timedelta(days=int(c["vigencia_dias"])) < hoy:
+        fecha = date.fromisoformat(c["fecha"])
+        if fecha + timedelta(days=int(c["vigencia_dias"])) < hoy:
             continue
-        prev = por_prov.get(c["proveedor"])
-        if prev is None or f > prev[0]:
-            por_prov[c["proveedor"]] = (f, c["costo"])
-    if len(por_prov) < 3:
+        previo = reciente.get(c["proveedor"])
+        if previo is None or fecha > previo[0]:
+            reciente[c["proveedor"]] = (fecha, c["costo"])
+
+    if len(reciente) < MINIMO_COSTOS:
         return None
-    bajos = sorted(Decimal(str(v[1])) for v in por_prov.values())[:3]
-    precio = (sum(bajos) / 3) / (1 - Decimal(margen))
+    bajos = sorted(Decimal(costo) for _, costo in reciente.values())[:MINIMO_COSTOS]
+    precio = sum(bajos) / MINIMO_COSTOS / (1 - margen)
     return int(precio.to_integral_value(rounding=ROUND_CEILING))
 
 
 def cotizar(origen: str, destino: str, equipo: str) -> dict:
-    o = datos.resolver_ciudad(origen)
-    d = datos.resolver_ciudad(destino)
+    """Cotiza con nombres flexibles ('Guadalajara', 'seco', 'refri') y el MARGEN configurado."""
+    o, d = datos.resolver_ciudad(origen), datos.resolver_ciudad(destino)
     for texto, canon in ((origen, o), (destino, d)):
         if canon is None:
             return {
                 "ok": False,
-                "mensaje": f"No reconozco la ciudad '{texto}'. Ciudades con servicio: "
-                + ", ".join(datos.ciudades())
-                + ".",
+                "mensaje": f"No reconozco la ciudad '{texto}'. "
+                f"Ciudades con servicio: {', '.join(datos.ciudades())}.",
             }
     e = datos.resolver_equipo(equipo)
     if e is None:
-        return {
-            "ok": False,
-            "mensaje": f"No reconozco el equipo '{equipo}'. Equipos disponibles: Seco o Refrigerado.",
-        }
-    precio = calcular_precio(
-        datos.cargar().get("costos_proveedor", []), o, d, e, config.HOY, config.MARGEN
-    )
+        return {"ok": False, "mensaje": f"No reconozco el equipo '{equipo}'. Usa 'Seco' o 'Refrigerado'."}
+
+    precio = calcular_precio(datos.cargar().get("costos_proveedor", []), o, d, e, config.HOY, config.MARGEN)
     if precio is None:
         return {
             "ok": False,
