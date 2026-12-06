@@ -122,6 +122,24 @@ def main() -> None:
         check(prohibido not in txt, f"20418 sin '{prohibido}'")
     txt, d = call("cotizar", {"origen": "Guadalajara", "destino": "Ensenada", "equipo": "seco"})
     check(d.get("precio_mxn") == 75000, "cotizar = 75000")
+    txt, d = call("cotizar", {"origen": "Hermosillo", "destino": "Tijuana", "equipo": "refri"})
+    check(d.get("precio_mxn") == 50000, "cotizar refri HMO->TIJ = 50000")
+    txt, d = call("cotizar", {"origen": "Culiacán", "destino": "Ensenada", "equipo": "Seco"})
+    check(d.get("ok") is False and "manual" in txt, "cotizar con <3 costos -> manual")
+    for prohibido in ("Alfa", "Beta", "Gamma", "costo", "margen", "0.12"):
+        check(prohibido not in txt, f"cotizar sin '{prohibido}'")
+    txt, d = call("mis_cargas", {})
+    folios = sorted(int(c.get("folio")) for c in d["cargas"])
+    check(folios == [20390, 20402, 20418, 20425], f"mis_cargas todas de Ana = {folios}")
+    for prohibido in ("interno", "costo_proveedor", "proveedor", "Empaques Demo Dos", "20431"):
+        check(prohibido not in txt, f"mis_cargas sin '{prohibido}'")
+
+    if "--pedir" in sys.argv:  # dispara el webhook real
+        txt, d = call("pedir_camion", {"origen": "Hermosillo", "destino": "Tijuana", "fecha": "2026-12-07",
+                                       "equipo": "refrigerado", "producto": "Uva de mesa"})
+        check(d.get("ok") is True and str(d.get("referencia", "")).startswith("SF-"), f"pedir_camion {d.get('referencia')}")
+        check(d.get("aviso_enviado") is True, "aviso enviado al webhook")
+        check(d.get("empresa") == "Agrícola Demo Uno", "empresa sale del token")
 
     if fallos:
         print("\nFALLOS:", *fallos, sep="\n - ")
