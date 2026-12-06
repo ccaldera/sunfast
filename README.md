@@ -67,18 +67,24 @@ App Service Linux, Python 3.12, B1, una instancia, Always On.
 
 ```
 .\deploy\azure.ps1 -Name <nombre> -WebhookUrl <url>
-.\deploy\azure.ps1 -Name <nombre> -WebhookUrl <url> -RedeployOnly   # solo redeploy
+.\deploy\azure.ps1 -Name <nombre> -RedeployOnly   # solo sube el último commit
 ```
 
-Equivalente manual:
+Equivalente manual (el código se sube con `git archive`, así nunca viajan `.env`, `.venv` ni bases locales):
 
 ```
-az webapp up --runtime PYTHON:3.12 --sku B1 --name <nombre> --resource-group sunfast-rg --location centralus
-az webapp config set --name <nombre> --resource-group sunfast-rg --startup-file "uvicorn app:app --host 0.0.0.0 --port 8000" --always-on true
-az webapp config appsettings set --name <nombre> --resource-group sunfast-rg --settings BASE_URL=https://<nombre>.azurewebsites.net MARGEN=0.12 WEBHOOK_URL=<url> TOKEN_SECRET=<secreto> DB_PATH=/home/data/sunfast.db SCM_DO_BUILD_DURING_DEPLOYMENT=true WEBSITES_PORT=8000
-az webapp log config --name <nombre> --resource-group sunfast-rg --application-logging filesystem --docker-container-logging filesystem --level information
-az webapp log tail --name <nombre> --resource-group sunfast-rg
+az group create -n sunfast-rg -l westus2
+az appservice plan create -g sunfast-rg -n <nombre>-plan --is-linux --sku B1 --number-of-workers 1
+az webapp create -g sunfast-rg -p <nombre>-plan -n <nombre> --runtime PYTHON:3.12
+az webapp config appsettings set -g sunfast-rg -n <nombre> --settings BASE_URL=https://<nombre>.azurewebsites.net MARGEN=0.12 WEBHOOK_URL=<url> TOKEN_SECRET=<secreto> DB_PATH=/home/data/sunfast.db SCM_DO_BUILD_DURING_DEPLOYMENT=true WEBSITES_PORT=8000
+az webapp config set -g sunfast-rg -n <nombre> --startup-file "uvicorn app:app --host 0.0.0.0 --port 8000" --always-on true
+az webapp log config -g sunfast-rg -n <nombre> --application-logging filesystem --docker-container-logging filesystem --level information
+git archive --format=zip -o app.zip HEAD
+az webapp deploy -g sunfast-rg -n <nombre> --src-path app.zip --type zip
+az webapp log tail -g sunfast-rg -n <nombre>
 ```
+
+Para cambiar el webhook o el margen sin redesplegar: `az webapp config appsettings set -g sunfast-rg -n <nombre> --settings WEBHOOK_URL=<url>`.
 
 El script conserva el `TOKEN_SECRET` existente en redeploys para no invalidar tokens.
 
